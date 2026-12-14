@@ -131,6 +131,7 @@ let currentMode: DbMode = DbMode.FastWal;
 let walFd: number = -1;
 let inTransaction = false;
 let isSearching = false;
+let replayingWal = false;
 
 // Dynamisch wachsender In-Memory Text-Speicher + O(1) Index
 let textsCapacity = 1024 * 1024;
@@ -250,46 +251,52 @@ function reloadFromDisk() {
     if (existsSync(LOG_PATH)) {
         const walBuf = readFileSync(LOG_PATH);
         if (walBuf.byteLength >= 16) {
-            const walPtr = ptr(walBuf);
-            const metaPtr = ptr(frameMetaScratch);
             let offset = 0;
             let recoveredAny = false;
+            replayingWal = true;
+            try {
+                // Reacquire FFI pointers per call: backing storage can change when buffers are
+                // materialized or collected during a long replay. Cached addresses became stale.
+                while (lib.symbols.wal_next_frame(ptr(walBuf), walBuf.byteLength, offset, ptr(frameMetaScratch)) === 1) {
+                    const frameType = frameMetaScratch[0];
+                    const payloadOffset = frameMetaScratch[1];
+                    const byteLen = frameMetaScratch[2];
+                    const nextOffset = frameMetaScratch[3];
+                    if (nextOffset <= offset || nextOffset > walBuf.byteLength) throw new Error("Invalid WAL recovery cursor");
+                    offset = nextOffset;
+                    recoveredAny = true;
 
-            while (lib.symbols.wal_next_frame(walPtr, walBuf.byteLength, offset, metaPtr) === 1) {
-                const frameType = frameMetaScratch[0];
-                const payloadOffset = frameMetaScratch[1];
-                const byteLen = frameMetaScratch[2];
-                offset = frameMetaScratch[3];
-                recoveredAny = true;
-
-                if (frameType === FRAME_RELATIONS) {
-                    const count = byteLen >>> 2;
-                    if (ramCursor + count > MAX_RAM_BUFFER) {
-                        Engine.triggerAsyncMerge();
-                    }
-                    const src = new Uint32Array(walBuf.buffer, walBuf.byteOffset + payloadOffset, count);
-                    ramBuffer.set(src, ramCursor);
-                    ramCursor += count;
-                } else if (frameType === FRAME_DELETE_ARTICLE) {
-                    const dv = new DataView(walBuf.buffer, walBuf.byteOffset + payloadOffset, 4);
-                    const delId = dv.getUint32(0, true);
-                    if (delId < MAX_ARTICLES) {
-                        deletedBits[delId >>> 5] |= 1 << (delId & 31);
-                        textsIndex[delId * 3 + 2] = 0;
-                        textsDirty = true;
-                    }
-                } else if (frameType === FRAME_TEXT) {
-                    const dv = new DataView(walBuf.buffer, walBuf.byteOffset + payloadOffset, byteLen);
-                    const artId = dv.getUint32(0, true);
-                    const textBytes = new Uint8Array(walBuf.buffer, walBuf.byteOffset + payloadOffset + 4, byteLen - 4);
-                    if (artId < MAX_ARTICLES) {
-                        deletedBits[artId >>> 5] &= ~(1 << (artId & 31));
-                        upsertedBits[artId >>> 5] |= 1 << (artId & 31);
-                        appendTextInMemory(artId, textBytes);
+                    if (frameType === FRAME_RELATIONS) {
+                        const count = byteLen >>> 2;
+                        if (ramCursor + count > MAX_RAM_BUFFER) {
+                            Engine.triggerAsyncMerge();
+                        }
+                        // Text frames have variable byte lengths, so the next relation payload may be unaligned.
+                        const alignedPayload = Uint8Array.from(walBuf.subarray(payloadOffset, payloadOffset + count * 4));
+                        const src = new Uint32Array(alignedPayload.buffer, alignedPayload.byteOffset, count);
+                        ramBuffer.set(src, ramCursor);
+                        ramCursor += count;
+                    } else if (frameType === FRAME_DELETE_ARTICLE) {
+                        const dv = new DataView(walBuf.buffer, walBuf.byteOffset + payloadOffset, 4);
+                        const delId = dv.getUint32(0, true);
+                        if (delId < MAX_ARTICLES) {
+                            deletedBits[delId >>> 5] |= 1 << (delId & 31);
+                            textsIndex[delId * 3 + 2] = 0;
+                            textsDirty = true;
+                        }
+                    } else if (frameType === FRAME_TEXT) {
+                        const dv = new DataView(walBuf.buffer, walBuf.byteOffset + payloadOffset, byteLen);
+                        const artId = dv.getUint32(0, true);
+                        const textBytes = new Uint8Array(walBuf.buffer, walBuf.byteOffset + payloadOffset + 4, byteLen - 4);
+                        if (artId < MAX_ARTICLES) {
+                            deletedBits[artId >>> 5] &= ~(1 << (artId & 31));
+                            upsertedBits[artId >>> 5] |= 1 << (artId & 31);
+                            appendTextInMemory(artId, textBytes);
+                        }
                     }
                 }
-            }
 
+            } finally { replayingWal = false; }
             if (recoveredAny) {
                 Engine.triggerAsyncMerge();
             }
@@ -478,7 +485,9 @@ export const Engine = {
         ramCursor = 0;
         txStartCursor = 0;
 
-        if (currentMode !== DbMode.Volatile) {
+        // A RAM-buffer merge during replay must not checkpoint a prefix or truncate
+        // the still-unread WAL. Persist only after all valid frames have been applied.
+        if (currentMode !== DbMode.Volatile && !replayingWal) {
             lib.symbols.atomic_write_file(
                 mmapCursor > 0 ? ptr(mmapRelations) : ptr(dummyU32),
                 mmapCursor * 4,
